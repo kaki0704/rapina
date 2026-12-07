@@ -182,6 +182,12 @@ Internal routes under `/__rapina/` are excluded from the generated spec, so the 
 
 ---
 
+## Testing the generated spec
+
+Use `rapina::testing::assert_openapi_snapshot(app).await` in a test to compare the full spec against `snapshots/openapi.snap`. A change to a route, request body, or required parameter will show up in the test diff. See [Testing the OpenAPI contract](/docs/core-concepts/testing/#testing-the-openapi-contract) for the test and the commands to create and update its snapshot.
+
+---
+
 ## CLI Tools
 
 The `rapina` CLI ships three subcommands for working with OpenAPI specs. All three require a running development server and accept `--host` (default `127.0.0.1`) and `--port` / `-p` (default `3000`, also reads `$RAPINA_PORT` or `$SERVER_PORT`).

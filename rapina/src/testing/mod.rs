@@ -7,4 +7,4 @@ mod client;
 mod snapshot;
 
 pub use client::{TestClient, TestRequestBuilder, TestResponse};
-pub use snapshot::assert_snapshot;
+pub use snapshot::{assert_openapi_snapshot, assert_snapshot};

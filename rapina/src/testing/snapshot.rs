@@ -1,14 +1,15 @@
-//! Snapshot testing for Rapina API responses.
+//! Snapshot testing for Rapina API responses and OpenAPI specifications.
 //!
-//! Provides golden-file testing: capture API response bodies as `.snap` files
-//! and compare against them on subsequent runs. Dynamic values (UUIDs,
-//! timestamps) are automatically redacted so snapshots stay stable.
+//! Compare response bodies and the generated spec against saved `.snap` files.
+//! Response snapshots redact dynamic values such as UUIDs and timestamps.
 
 use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
 
 use regex::Regex;
+
+use crate::{app::Rapina, openapi::OpenApiRegistry, response::APPLICATION_JSON};
 
 fn uuid_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -81,7 +82,7 @@ pub fn format_snapshot(status: u16, content_type: &str, body: &str) -> String {
 /// In bless mode (`RAPINA_BLESS=1`), writes the snapshot. Otherwise, compares
 /// against the existing snapshot and panics with a diff on mismatch.
 pub fn assert_snapshot(name: &str, status: u16, content_type: &str, body: &[u8]) {
-    assert_snapshot_impl(
+    assert_snapshot_in(
         name,
         status,
         content_type,
@@ -94,19 +95,7 @@ pub fn assert_snapshot(name: &str, status: u16, content_type: &str, body: &[u8])
 /// Assert a response matches its snapshot file under a given base directory.
 ///
 /// The `bless` parameter controls whether to write or compare.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn assert_snapshot_in(
-    name: &str,
-    status: u16,
-    content_type: &str,
-    body: &[u8],
-    base_dir: &Path,
-    bless: bool,
-) {
-    assert_snapshot_impl(name, status, content_type, body, base_dir, bless);
-}
-
-fn assert_snapshot_impl(
     name: &str,
     status: u16,
     content_type: &str,
@@ -123,17 +112,61 @@ fn assert_snapshot_impl(
     };
 
     let snapshot = format_snapshot(status, content_type, &display_body);
+    compare_or_bless(name, &snapshot, base_dir, bless);
+}
+
+/// Compare the application's generated OpenAPI spec with `snapshots/openapi.snap`.
+///
+/// Set `RAPINA_BLESS=1` to create or update the snapshot, then commit it with the test.
+///
+/// ```no_run
+/// use rapina::{prelude::Rapina, testing::assert_openapi_snapshot};
+///
+/// #[tokio::test]
+/// async fn openapi_contract() {
+///     let app = Rapina::new().openapi("My API", "1.0.0").discover();
+///     assert_openapi_snapshot(app).await;
+/// }
+/// ```
+///
+/// # Panics
+///
+/// Panics if OpenAPI was not enabled with `.openapi(..)`, or if the snapshot
+/// is missing or differs outside bless mode.
+pub async fn assert_openapi_snapshot(app: Rapina) {
+    assert_openapi_snapshot_in(app, Path::new("snapshots"), is_bless_mode());
+}
+
+fn assert_openapi_snapshot_in(app: Rapina, base_dir: &Path, bless: bool) {
+    assert!(
+        app.openapi,
+        "Call .openapi(..) before asserting the OpenAPI snapshot"
+    );
+    let app = app.prepare();
+    let registry = app
+        .state
+        .get::<OpenApiRegistry>()
+        .expect("prepared OpenAPI registry");
+    // Schema defaults and examples are contract values, so preserve them verbatim.
+    let mut spec = serde_json::to_value(registry.spec()).expect("serialize OpenAPI spec");
+    spec.sort_all_objects();
+    let body = serde_json::to_string_pretty(&spec).expect("format OpenAPI spec");
+    let snapshot = format_snapshot(200, APPLICATION_JSON, &body);
+    compare_or_bless("openapi", &snapshot, base_dir, bless);
+}
+
+fn compare_or_bless(name: &str, snapshot: &str, base_dir: &Path, bless: bool) {
     let snap_path = base_dir.join(format!("{}.snap", name));
 
     if bless {
         fs::create_dir_all(snap_path.parent().unwrap()).unwrap();
-        fs::write(&snap_path, &snapshot).unwrap();
+        fs::write(&snap_path, snapshot).unwrap();
         return;
     }
 
     let expected = fs::read_to_string(&snap_path).unwrap_or_else(|_| {
         panic!(
-            "Snapshot '{}' not found at {}. Run with --bless to create it.",
+            "Snapshot '{}' not found at {}. Set RAPINA_BLESS=1 or run rapina test --bless to create it.",
             name,
             snap_path.display()
         )
@@ -144,7 +177,7 @@ fn assert_snapshot_impl(
             "Snapshot '{}' mismatch!\n\n--- expected ({})\n+++ actual\n\n{}",
             name,
             snap_path.display(),
-            line_diff(&expected, &snapshot)
+            line_diff(&expected, snapshot)
         );
     }
 }
@@ -187,6 +220,71 @@ fn line_diff(expected: &str, actual: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn openapi_app(path: &str) -> Rapina {
+        let router =
+            crate::router::Router::new().get_named(path, "get_item", |_, _, _| async { "item" });
+        Rapina::new()
+            .router(router)
+            .openapi("Items", "2026-03-14T10:30:00Z")
+    }
+
+    #[test]
+    fn openapi_snapshot_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_openapi_snapshot_in(openapi_app("/items/:id"), dir.path(), true);
+        let snapshot = fs::read_to_string(dir.path().join("openapi.snap")).unwrap();
+        let body = snapshot
+            .strip_prefix("HTTP 200 OK\nContent-Type: application/json\n\n")
+            .unwrap();
+        let spec: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(spec["info"]["version"], "2026-03-14T10:30:00Z");
+        assert_eq!(
+            spec["paths"]["/items/{id}"]["get"]["parameters"][0]["required"],
+            true
+        );
+        assert_openapi_snapshot_in(openapi_app("/items/:id"), dir.path(), false);
+    }
+
+    #[test]
+    #[should_panic(expected = "Snapshot 'openapi' mismatch")]
+    fn openapi_snapshot_detects_route_change() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_openapi_snapshot_in(openapi_app("/items/:id"), dir.path(), true);
+        assert_openapi_snapshot_in(openapi_app("/products/:id"), dir.path(), false);
+    }
+
+    #[test]
+    #[should_panic(expected = "Snapshot 'openapi' mismatch")]
+    fn openapi_snapshot_detects_newly_required_header() {
+        use crate::discovery::HeaderParamInfo;
+        use crate::router::{RouteConfig, Router};
+
+        let app = |required| {
+            let config = RouteConfig {
+                header_parameters: vec![HeaderParamInfo {
+                    name: "X-Region".into(),
+                    required,
+                }],
+                ..RouteConfig::default()
+            };
+            let router =
+                Router::new().route_named(http::Method::GET, "/items", config, |_, _, _| async {
+                    "items"
+                });
+            Rapina::new().router(router).openapi("Items", "1.0")
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        assert_openapi_snapshot_in(app(false), dir.path(), true);
+        assert_openapi_snapshot_in(app(true), dir.path(), false);
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "Call .openapi(..)")]
+    async fn openapi_snapshot_requires_openapi() {
+        assert_openapi_snapshot(Rapina::new()).await;
+    }
 
     // --- redact ---
 

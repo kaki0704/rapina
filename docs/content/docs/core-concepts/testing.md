@@ -336,6 +336,23 @@ rapina test --bless
 
 Commit the updated `.snap` files alongside your code changes so reviewers can see exactly what changed in the response shape.
 
+### Testing the OpenAPI contract
+
+Pass the same app configuration you serve to `assert_openapi_snapshot`. The helper generates the spec in memory, including routes registered by `.discover()`. It requires `.openapi(..)` and preserves literal values in schemas and examples.
+
+```rust
+use rapina::prelude::Rapina;
+use rapina::testing::assert_openapi_snapshot;
+
+#[tokio::test]
+async fn openapi_contract() {
+    let app = Rapina::new().openapi("My API", "1.0.0").discover();
+    assert_openapi_snapshot(app).await;
+}
+```
+
+Run `RAPINA_BLESS=1 cargo test openapi_contract` to create `snapshots/openapi.snap`. Run `cargo test openapi_contract` to compare against it. When the contract changes intentionally, bless again and review the snapshot diff alongside the code change.
+
 ## Complete example
 
 A full CRUD test for a small in-memory API:
